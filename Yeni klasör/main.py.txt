@@ -1,0 +1,384 @@
+
+from keep_alive import keep_alive
+keep_alive()
+
+import os
+import re
+import unicodedata
+import discord
+from discord.ext import commands, tasks
+from datetime import datetime, timedelta
+from collections import defaultdict
+import time
+
+
+TOKEN = os.getenv("DISCORD_TOKEN")  # .env dosyana DISCORD_TOKEN ekle
+GUILD_ID = int(os.getenv("GUILD_ID", "0"))  # İsteğe bağlı: belirli sunucu id'si
+
+intents = discord.Intents.default()
+intents.messages = True
+intents.guilds = True
+intents.members = True
+intents.voice_states = True
+intents.message_content = True
+
+bot = commands.Bot(command_prefix="+", intents=intents)
+
+last_active = {}  # inaktif kontrol için dictionary
+
+# --- METİN NORMALİZASYONU ---
+def normalize_text(text: str) -> str:
+    text = text.lower()
+    replacements = {
+        "ı": "i", "ö": "o", "ü": "u", "ç": "c", "ş": "s", "ğ": "g",
+        "0": "o", "1": "i", "!": "i", "@": "a", "$": "s"
+    }
+    for old, new in replacements.items():
+        text = text.replace(old, new)
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("utf-8")
+    return text
+
+# --- KÜFÜR LİSTESİ ---
+kufurler = [
+    "amk", "aq", "mk", "orospu", "surtuk", "pic",
+    "yarrak", "yarak", "sik", "siktir", "sikerim", "sikeyim",
+    "sikik", "sikmis", "sikey", "annesiz", "ibne", "ibneler",
+    "got", "gotveren", "amina", "pezevenk", "oc", "anani",
+    "orospu cocugu", "gavat", "sersefsiz", "kahpe", "amcik",
+    "porno", "fuck", "shit", "bitch", "motherfucker",
+    "allahini", "kitabini", "tanrini", "peygamberini", "muhammetini", "allahsiz",
+    "siyahi", "zenci", "nigga", "niga", "nıggga","allahını",
+    "karini sikeyim", "avradini sikeyim", "o.c", "oe",
+    "orospu evladi", "babani sikeyim", "sikerimo", "babasiz","allah",
+    "basur", "zuppe", "fahise","tanrı","tanrını","Jesus","isa","musa","kitap","peygamber",
+    "atatürk", "atatorkunu", "atatork sikiyim", "allah", "tanri", "tanrini",
+    "sehit", "sehidini", "sehitlerini", "gazini", "gazilerini", "gazi","vatanını",
+    "turkiyeni", "turkiye", "bayragini", "bayragini sikiyim",
+    "vatanini", "milletini", "devletini", "annen", "anneni"
+]
+
+# --- SPAM & KÜFÜR & LINK FİLTRESİ ---
+user_messages = defaultdict(list)
+user_violations = defaultdict(int)
+
+SPAM_THRESHOLD = 5
+SPAM_TIME = 10
+BAN_THRESHOLD = 10
+
+LOG_CHANNEL_ID = 1329856368127250462  # Tek log kanalı
+
+AUTHORIZED_ROLE = ("O5-1", "Factotum")  
+
+@bot.event
+async def on_message(message):
+    if message.author.bot:
+        return
+
+    now_time = time.time()
+    msg = normalize_text(message.content)
+
+    # ---- last_active (mesaj atan kullanıcı aktif sayılır) ----
+    if any(role.name == "Vakıf Personeli" for role in message.author.roles):
+        last_active[message.author.id] = datetime.utcnow()
+
+    # ---- Küfür filtresi ----
+    for kelime in kufurler:
+        if re.search(rf"\b{re.escape(kelime)}\b", msg):
+            try:
+                await message.delete()
+            except:
+                pass
+            try:
+                sure = timedelta(minutes=5)
+                await message.author.timeout(sure, reason="Küfür Engeli")
+                await message.channel.send(f"⛔ {message.author.mention}, küfür yasak! **5 dakika susturuldun.**", delete_after=8)
+            except Exception as e:
+                print(f"Susturma hatası: {e}")
+            return
+
+    # ---- Link filtresi ----
+    muaf_roller = ["Factotum", 'O5-1 "Yönetici"']
+    if not any(role.name in muaf_roller for role in message.author.roles):
+        url_pattern = re.compile(r"(https?://\S+|www\.\S+)", re.IGNORECASE)
+        if url_pattern.search(message.content):
+            try:
+                await message.delete()
+            except:
+                pass
+            await message.channel.send(f"{message.author.mention}, sunucuda link paylaşımı yasaktır!", delete_after=8)
+            return
+
+    user_messages = {}
+    user_violations = {}
+
+    SPAM_TIME = 5          # saniye (mesajlar arasında süre kontrolü)
+    SPAM_THRESHOLD = 3     # bu kadar kısa sürede mesaj atarsa spam sayılır
+    MAX_WARNINGS = 2       # toplam 2 uyarı
+    LOG_CHANNEL_ID = 1329856368127250462
+
+  # log kanal id
+
+    @bot.event
+    async def on_message(message):
+        if message.author.bot:
+            return
+
+        now_time = time.time()
+
+        if message.author.id not in user_messages:
+            user_messages[message.author.id] = []
+
+        if message.author.id not in user_violations:
+            user_violations[message.author.id] = 0
+
+        user_messages[message.author.id] = [
+            t for t in user_messages[message.author.id] if now_time - t <= SPAM_TIME
+        ]
+
+
+        user_messages[message.author.id].append(now_time)
+
+        if len(user_messages[message.author.id]) > SPAM_THRESHOLD:
+            user_violations[message.author.id] += 1
+            level = user_violations[message.author.id]
+
+            if level <= MAX_WARNINGS:
+                await message.channel.send(
+                    f"{message.author.mention}, spam yapıyorsun! ({level}/{MAX_WARNINGS} uyarı)"
+                )
+                user_messages[message.author.id] = []
+            else:
+                try:
+                    await message.guild.ban(message.author, reason="Spam yaptığı için banlandı")
+                    await message.channel.send(f"⛔ {message.author.mention} spam yaptığı için banlandı!")
+                except:
+                    await message.channel.send(f"{message.author.mention} banlanamadı! Yetkileri kontrol edin.")
+
+                log_channel = bot.get_channel(LOG_CHANNEL_ID)
+                if log_channel:
+                    await log_channel.send(
+                        f"{message.author} spam yaptı ve sunucudan **banlandı**. Kanal: {message.channel.name}"
+                    )
+
+                user_messages.pop(message.author.id, None)
+                user_violations.pop(message.author.id, None)
+
+        await bot.process_commands(message)
+
+@bot.event
+async def on_member_join(member):
+    try:
+        mesaj = (
+            f"👋 Merhaba {member.name}, Upsilon’a hoş geldin!\n\n"
+            "Vakıf personeli olmak istiyorsan önce **oryantasyona katılman gerekiyor**. " 
+            "Oryantasyonda sana kurallar, sistem ve buradaki düzen anlatılacak.\n\n"
+            "Oryantasyonun ardından **işe alım formunu doldurarak** resmi olarak Vakıf personeli olabilirsin.\n\n" 
+            "🔔 Oryantasyon duyuruları takip etmeyi unutma!"
+        )
+        await member.send(mesaj)
+    except discord.Forbidden:
+        print(f"{member.name} kullanıcısına DM gönderilemedi.")
+    except Exception as e:
+        print(f"Beklenmeyen hata: {e}")
+
+
+@bot.event
+async def on_voice_state_update(member, before, after):
+    if any(role.name == "Vakıf Personeli" for role in member.roles):
+        if before.channel is None and after.channel is not None:
+            last_active[member.id] = datetime.utcnow()
+
+
+@tasks.loop(hours=24)
+async def check_inactive():
+    await bot.wait_until_ready()
+
+    guild = bot.get_guild(GUILD_ID) if GUILD_ID else bot.guilds[0] if bot.guilds else None
+    if guild is None:
+        return
+
+    role = discord.utils.get(guild.roles, name="Vakıf Personeli")
+    if role is None:
+        print("Rol bulunamadı: Vakıf Personeli")
+        return
+
+    now = datetime.utcnow()
+    cutoff = now - timedelta(days=5)
+
+    for member in role.members:
+        last_time = last_active.get(member.id)
+        if last_time is None or last_time < cutoff:
+            try:
+                dm_message = (
+                    f"Merhaba {member.name},\n\n"
+                    "Son 5 gündür sunucuda mesaj yazma veya sesli kanala giriş yapmadığın tespit edildi.\n"
+                    "Bu durumun bir mazereti varsa lütfen bir yetkiliye bildir. "
+                    "Aksi takdirde departmandan çıkarılman söz konusu olabilir."
+                )
+                await member.send(dm_message)
+                print(f"{member.name} kullanıcısına DM gönderildi.")
+            except Exception as e:
+                print(f"{member.name} kullanıcısına DM gönderilemedi: {e}")
+
+
+@bot.event
+async def on_ready():
+    print(f"{bot.user} olarak giriş yapıldı!")
+    if not check_inactive.is_running():
+        check_inactive.start()
+
+
+
+@bot.command()
+async def mute(ctx, member: discord.Member):
+    if not any(role.name in AUTHORIZED_ROLE for role in ctx.author.roles):
+        await ctx.send("Bu komutu kullanmaya yetkin yok!")
+        return
+
+    if member.voice and member.voice.channel:
+        await member.edit(mute=True)
+        await ctx.send(f"{member.mention} mikrofonu kapatıldı!")
+    else:
+        await ctx.send(f"{member.mention} sesli kanalda değil.")
+
+
+@bot.command()
+async def upsilon(ctx):
+    embed = discord.Embed(
+        title="📍 Bölge Upsilon Hakkında",
+        description=(
+            "**🔒 Güvenlik:** Maksimum düzeyde koruma sistemleri ve izleme altyapısı.\n"
+            "**🔬 Araştırma:** Anomalilerin bilimsel incelemesi ve deneysel test süreçleri.\n"
+            "**📦 Muhafaza:** Kontrollü, yüksek güvenlikli muhafaza bölmeleri.\n"
+            "**👥 Personel Yapısı:** Sınıf-D’den Seviye-5’e kadar farklı yetki kademeleriyle personel görev yapar.\n"
+            "**🎓 Eğitim ve Oryantasyon:** Vakıf kuralları ve güvenlik protokolleri öğretilir.\n"
+            "**📡 İletişim ve Koordinasyon:** Protokollerle yönetilir, toplantılarla desteklenir.\n"
+            "**⚖️ Disiplin ve Kurallar:** Uyum zorunludur.\n\n"
+            "📌 Bölge Upsilon, SCP Vakfı’nın görevlerini yürütmek için kritik öneme sahiptir.\n"
+            "ℹ️ Daha fazla bilgi için sunucudaki **Genel Bilgilendirme** kanallarını inceleyin."
+        ),
+        color=discord.Color.dark_blue()
+    )
+    await ctx.send(embed=embed)
+
+@bot.command()
+async def rpbaşlat(ctx):
+    allowed_roles = ["Factotum", "O5-1"]  
+
+
+    user_roles = [role.name for role in ctx.author.roles]
+
+    # Yetki kontrolü
+    if not any(role in user_roles for role in allowed_roles):
+        await ctx.send("❌ Bu komutu kullanma yetkin yok.")
+        return
+
+    embed = discord.Embed(
+        title="🎭 RP Etkinliği Başladı",
+        description=(
+            "(RP) etkinliği resmi olarak **başlatılmıştır**.\n"
+            "**RP süresi:** [BELİRSİZ] sona erecektir.\n\n"
+            "🛡️ **Kurallar ve Düzen:**\n"
+            "• Tüm oyuncular RP moduna geçer,\n"
+            "• Sunucu yetkilileri RP akışını denetler,\n"
+            "• Kurallara uygun olmayan davranışlar **uyarılır** veya **cezalandırılır**.\n\n"
+            "📌 RP deneyiminin sağlıklı ve adil olması için belirtilen kurallara ve saatlere dikkat ediniz.\n\n"
+            "🎬 Herkese iyi roller dileriz!"
+        ),
+        color=discord.Color.purple()
+    )
+    embed.set_footer(text="Upsilon RP Yönetimi")
+    await ctx.send(embed=embed)
+
+
+
+@bot.command()
+async def rpbitir(ctx):
+        allowed_roles = ["Factotum", "O5-1"] 
+
+        user_roles = [role.name for role in ctx.author.roles]
+
+        if not any(role in user_roles for role in allowed_roles):
+            await ctx.send("❌ Bu komutu kullanma yetkin yok.")
+            return
+
+        embed = discord.Embed(
+            title="🔚 RP Etkinliği Sona Erdi",
+            description=(
+                "**(RP)** etkinliği resmi olarak sona erdirilir. RP süresi saat **[BELİRSİZ]** sona ermiş olur.\n\n"
+                "**RP bitişiyle birlikte:**\n"
+                "• RP modundan çıkış yapılır,\n"
+                "• Oyuncular normal oyun moduna döner,\n"
+                "• RP ile ilgili kuralların sona erdiği bildirilir.\n\n"
+                "📌 Sunucumuzda düzenin korunması ve RP saatlerine uyum sağlanması için **RP bitiş komutu** önemlidir.\n"
+                "**Lütfen bu saate riayet ederek oyunun akışına destek olunuz.**"
+            ),
+            color=discord.Color.red()
+        )
+        await ctx.send(embed=embed)
+
+
+
+@bot.command()
+async def yardım(ctx):
+    embed = discord.Embed(
+        title="📖 Komut Listesi - Yardım Menüsü",
+        description="Aşağıda kullanabileceğiniz komutların listesi yer alır:",
+        color=discord.Color.green()
+    )
+    embed.add_field(name="+yardım", value="Tüm komutları listeler.", inline=True)
+    embed.add_field(name="+oryantasyon <saat> @Host @CoHost", value="Oryantasyon sürecini başlatır.", inline=True)
+    embed.add_field(name="+rpbaşlat", value="RP etkinliğini başlatır.", inline=True)
+    embed.add_field(name="+rpbitir", value="RP etkinliğini bitirir.", inline=True)
+    embed.add_field(name="+bilgi", value="Rol ve süreç bilgilendirmesi verir.", inline=True)
+    embed.add_field(name="+upsilon", value="Bölge Upsilon hakkında bilgi verir.", inline=True)
+    embed.add_field(name="+yönetici", value="Yönetici yetkisini kontrol eder.", inline=True)
+    embed.add_field(name="+küfür <kelime>", value="Küfür listesine kelime ekler.", inline=True)
+    embed.add_field(name="+link", value="Web siteye katılmak isteyenler için davet bağlantısını gösterir.", inline=True)
+
+
+    await ctx.send(embed=embed)
+@bot.command()
+async def link(ctx):
+    await ctx.send("🔗 Buyrun sunucu linkimiz: https://sites.google.com/view/bolgeupsilon/ana-sayfa")
+
+@bot.event
+async def on_member_join(member):
+    try:
+        mesaj = (
+            f"👋 Merhaba {member.name}, Upsilon sunucusuna hoş geldin!\n\n"
+            "📚 **Oryantasyon Neden Gerekli?**\n"
+            "Oryantasyonu tamamlamadan her hangi bir departmana giriş yapamazsın.\n\n"
+            "Oryantasyon, Vakıf hiyerarşisini, kurallarını ve sistemini anlatır. "
+            "🏢 **Katılabileceğin Departmanlar:**\n"
+            "- 📦 Lojistik Departmanı\n"
+            "- 🧪 Bilim Departmanı\n"
+            "- 🛡️ Güvenlik Departmanı\n"
+            "- ⚖️ Etik Komitesi\n\n"
+            "📍 **Bölge Upsilon Hakkında Kısa Bilgi:**\n"
+            "Bölge Upsilon, anomalilerin gözlemlenmesi, muhafazası ve incelenmesi amacıyla kurulan bağımsız bir Vakıf organizasyonudur. "
+            "Kendi yönetim sistemine sahip olan bu vakıf; eğitim, araştırma, güvenlik ve operasyonel faaliyetleri bünyesinde yürütür. "
+            "Personel, yetenek ve yeterliliklerine göre uygun birim veya departmanlara atanır; bu süreçte tüm atamalar Vakıf'ın ihtiyaçları ve iç protokolleri doğrultusunda gerçekleştirilir."
+        )
+
+        await member.send(mesaj)
+
+    except discord.Forbidden:
+        print(f"{member.name} kullanıcısına DM gönderilemedi.")
+    except Exception as e:
+        print(f"Beklenmeyen hata: {e}")
+
+# --- KOMUT HATA YAKALAMA ---
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandNotFound):
+        await ctx.send("❌ Bu komut bulunamadı. `+yardım` komutu ile geçerli komutları görebilirsin.")
+    else:
+        raise error
+
+
+
+last_active = {}
+
+# --- BOTU ÇALIŞTIR ---
+bot.run("MTM4MDE5Mzc1OTEyNzQwNDU1NA.GUn1XN.OYOU4MoAe1rrlXV0tK_oD4HMnzTVsPKpJq-WN0")
